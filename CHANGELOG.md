@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+## v0.8.0 — 2026-12-11
+
+- Upgrade the CubeSandbox Python SDK to `cubesandbox==0.9.0` with full backward
+  compatibility across existing lease, file, job, PTY, checkpoint, trusted-task,
+  and audit flows.
+- Add governed dynamic CPU, memory, and rootfs scale-up on `acquire` and
+  `checkpoint_fork` backed by fail-closed Profile ceilings (`max_cpu_count`,
+  `max_memory_mb`, `max_rootfs_size`), active-session conflict detection
+  (`409 session_resource_conflict`), and fail-fast rejection of rootfs expansion
+  on `fs-only` snapshot forks (`409 checkpoint_rootfs_resize_unsupported`).
+- Add governed checkpoint TTL (`ttl_seconds` bounded by Profile defaults/max)
+  with persisted and returned upstream `expires_at`.
+- Add governed live volume hot-attach (`POST /v1/leases/{lease_ref}/volumes/attach`,
+  `volume:attach` scope, and `cube_volume_attach` tool across MCP, Hermes,
+  OpenClaw, DSH, and `scripts/install.sh`) using pre-declared opaque volume
+  aliases without exposing raw `volume_id`, enforcing `read_only` floors and
+  duplicate-mount guards.
+- Expose v0.9.0 `runtime_spec` (`cpu_milli`, `memory_mb`, `disk_size_mb`,
+  `backend`, `envd_version`) and `attached_volumes` on `lease_status`, plus
+  `dynamic_resources` and `volume_hot_attach` capability flags on `discover`.
+- Validate against a live CubeSandbox v0.9.0 Kubernetes cluster over HTTP and
+  MCP stdio (`tests/acceptance/cubesandbox_v090_adapter_live.py`) and record
+  observed Cubestor boundaries (`cubestor memory resize is not supported` on
+  pause/fork after memory resize, and post-rollback `fs-only` limitation).
+
 ## v0.7.0 — 2026-11-14
 
 - Pin the CubeSandbox Python SDK to v0.8.0 and support filesystem-only

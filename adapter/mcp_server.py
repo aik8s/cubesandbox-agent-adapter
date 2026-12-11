@@ -124,14 +124,20 @@ def build_mcp_server(client: Optional[AdapterHttpClient] = None, *, profile: Opt
         session_key: str,
         request_id: Optional[str] = None,
         profile: Optional[str] = None,
+        cpu_count: Optional[int] = None,
+        memory_mb: Optional[int] = None,
+        rootfs_size: Optional[str] = None,
     ) -> dict:
-        """Acquire or reconnect an isolated CubeSandbox lease."""
+        """Acquire or reconnect an isolated CubeSandbox lease, with optional governed v0.9 resource overrides."""
         return api.post(
             "/v1/leases/acquire",
             _compact(
                 runtime=runtime,
                 session_key=session_key,
                 profile=profile or selected_profile,
+                cpu_count=cpu_count,
+                memory_mb=memory_mb,
+                rootfs_size=rootfs_size,
                 request_id=request_id,
             ),
         )
@@ -249,11 +255,15 @@ def build_mcp_server(client: Optional[AdapterHttpClient] = None, *, profile: Opt
 
     @mcp.tool()
     def cube_checkpoint(
-        lease_ref: str, name: Optional[str] = None, mode: Optional[str] = None
+        lease_ref: str,
+        name: Optional[str] = None,
+        mode: Optional[str] = None,
+        ttl_seconds: Optional[int] = None,
     ) -> dict:
-        """Create a full or fs-only checkpoint; fs-only forks cold and cannot roll back."""
+        """Create a full or fs-only checkpoint with optional TTL; fs-only forks cold and cannot roll back."""
         return api.post(
-            f"/v1/leases/{api.segment(lease_ref)}/checkpoints", _compact(name=name, mode=mode)
+            f"/v1/leases/{api.segment(lease_ref)}/checkpoints",
+            _compact(name=name, mode=mode, ttl_seconds=ttl_seconds),
         )
 
     @mcp.tool()
@@ -278,11 +288,33 @@ def build_mcp_server(client: Optional[AdapterHttpClient] = None, *, profile: Opt
         )
 
     @mcp.tool()
-    def cube_fork(lease_ref: str, checkpoint_ref: str, branch: Optional[str] = None) -> dict:
-        """Fork a new lease from a checkpoint when its profile permits it."""
+    def cube_fork(
+        lease_ref: str,
+        checkpoint_ref: str,
+        branch: Optional[str] = None,
+        cpu_count: Optional[int] = None,
+        memory_mb: Optional[int] = None,
+        rootfs_size: Optional[str] = None,
+    ) -> dict:
+        """Fork a new lease from a checkpoint when its profile permits it, with optional v0.9 resource overrides."""
         return api.post(
             f"/v1/leases/{api.segment(lease_ref)}/checkpoints/{api.segment(checkpoint_ref)}/fork",
-            _compact(branch=branch),
+            _compact(
+                branch=branch,
+                cpu_count=cpu_count,
+                memory_mb=memory_mb,
+                rootfs_size=rootfs_size,
+            ),
+        )
+
+    @mcp.tool()
+    def cube_volume_attach(
+        lease_ref: str, volume: str, read_only: Optional[bool] = None
+    ) -> dict:
+        """Hot-attach a profile-approved persistent volume to a running CubeSandbox v0.9+ lease."""
+        return api.post(
+            f"/v1/leases/{api.segment(lease_ref)}/volumes/attach",
+            _compact(volume=volume, read_only=read_only),
         )
 
     @mcp.tool()

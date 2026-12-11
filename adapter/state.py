@@ -38,6 +38,11 @@ class LeaseRecord:
     template_version: Optional[str] = None
     mcp_gateway_token: Optional[str] = field(default=None, repr=False)
     last_renewed_at: float = 0.0
+    cpu_count: Optional[int] = None
+    memory_mb: Optional[int] = None
+    rootfs_size: Optional[str] = None
+    attached_volumes: list[Dict[str, Any]] = field(default_factory=list)
+    runtime_spec: Optional[Dict[str, Any]] = None
 
     @classmethod
     def from_dict(cls, value: Dict[str, Any]) -> "LeaseRecord":
@@ -83,6 +88,8 @@ class CheckpointRecord:
     backend_id: str = "default"
     created_at: float = field(default_factory=time.time)
     mode: str = "full"
+    ttl_seconds: Optional[int] = None
+    expires_at: Optional[str] = None
 
     @classmethod
     def from_dict(cls, value: Dict[str, Any]) -> "CheckpointRecord":

@@ -140,6 +140,7 @@ class FakePty:
 class FakeSnapshot:
     snapshot_id: str
     mode: str = "full"
+    expires_at: str | None = None
 
 
 class FakeSandbox:
@@ -162,6 +163,8 @@ class FakeSandbox:
         self.killed = False
         self.closed = False
         self.rolled_back_to = None
+        self.attached_volumes = []
+        self.last_snapshot_ttl = None
         self.__class__.created.append(self)
         self.__class__.by_id[self.sandbox_id] = self
 
@@ -193,7 +196,12 @@ class FakeSandbox:
     def get_info(self):
         if self.killed:
             raise SandboxNotFoundError("sandbox no longer exists")
-        return {"state": "paused" if self.paused else "running"}
+        info = {"state": "paused" if self.paused else "running"}
+        if "cpu_count" in self.create_args:
+            info["cpuMilli"] = self.create_args["cpu_count"]
+        if "memory_mb" in self.create_args:
+            info["memoryMB"] = self.create_args["memory_mb"]
+        return info
 
     def get_mcp_token(self):
         return "gateway-private-test-token"
@@ -206,9 +214,16 @@ class FakeSandbox:
             raise SandboxNotFoundError("sandbox no longer exists")
         self.last_timeout = timeout
 
-    def create_snapshot(self, name=None, *, mode=None):
+    def create_snapshot(self, name=None, *, mode=None, ttl_seconds=None):
         self.last_snapshot_mode = mode
-        return FakeSnapshot(f"snapshot-{name or len(self.created)}", mode or "full")
+        self.last_snapshot_ttl = ttl_seconds
+        expires_at = "2026-12-12T00:00:00Z" if ttl_seconds is not None else None
+        return FakeSnapshot(f"snapshot-{name or len(self.created)}", mode or "full", expires_at)
+
+    def attach_volume(self, volume, path, *, read_only=False):
+        if self.killed:
+            raise SandboxNotFoundError("sandbox no longer exists")
+        self.attached_volumes.append((volume, path, read_only))
 
     def rollback(self, snapshot_id):
         self.rolled_back_to = snapshot_id

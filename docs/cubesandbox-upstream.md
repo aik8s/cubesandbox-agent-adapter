@@ -1,6 +1,55 @@
 # CubeSandbox upstream status / 上游状态
 
-Checked on 2026-11-14 / 核对日期：2026-11-14.
+Checked on 2026-12-11 / 核对日期：2026-12-11.
+
+## v0.9.0：集群升级、新特性验收与 Adapter 适配（2026-12-11）
+
+本地测试集群从 CubeSandbox v0.8.0 原地升级到 v0.9.0（单计算节点 + 单控制面节点、Pod 网络、启用
+CubeCubestor 与 CubeJuiceFS、迁移至 `cube-node-operator` 管理的单节点 StatefulSet，并移除旧
+`cube-lifecycle-manager`），官方 `helm test` 8/8 套件通过；原有 5 个模板通过 `cubemastercli tpl redo`
+重新分发到 v0.9.0 shim/kernel 后全部恢复 `READY`。Python SDK 同步升级为 PyPI `cubesandbox==0.9.0`
+（与现有 Adapter 全部 92 项测试 100% 向后兼容）。
+
+### 上游 v0.9.0 新特性实测
+
+| 实测项目 | 结果与关键边界 |
+| --- | --- |
+| Cubestor 存储引擎（`backend=cubestor`） | 暂停上传与恢复（1.67s / 0.21s）、完整快照回滚（2.44s）、克隆隔离、全新沙箱 `fs-only` 快照均通过 |
+| 动态 CPU / 内存 / 根文件系统扩容 | XFS 模板从 `2 vCPU / 1 GiB / 1 GiB` 扩至 `4 vCPU / 2 GiB / 2 GiB` 且跨 pause/resume 保留，超上限与缩盘被正确拒绝；**Cubestor 实测边界**：动态扩内存后的 Cubestor 沙箱在 `pause`/`fork` 时返回 `cubestor memory resize is not supported` |
+| 运行中卷热挂载 + S3 预签名直读 | `Sandbox.attach_volume` 无需重启即挂载 `virtiofs` 并跨 pause/resume 保留；`POST /volumes/{id}/content-url` 返回预签名直读地址，绕过控制面读取内容一致 |
+| 快照自动 TTL（`ttl_seconds`） | 返回 `expires_at`，15s TTL 快照约 65s 被后台周期清理自动回收 |
+| 容器生命周期 Hook（`postStart`/`preStop`） | 首条命令前已验证 `postStart` 落盘标记；同基础镜像多模板构建触发 RootFS 产物复用，构建耗时降至 3.3s–4.2s |
+| DAMON 内存回收 | guest `/proc/cmdline` 生效 `damon_reclaim.enabled=Y`、`min_age=1000000` 与自动计算的 `monitor_region_start` |
+| 细粒度出口规则（`host:port:proto`） | 创建与 `update_network` 均接受 `IP:port:tcp/udp` 与 `domain:port:tcp` 规则 |
+| 节点本地空闲超时（无 CLM） | 15s timeout + `on_timeout=kill` 在无 `cube-lifecycle-manager` 情况下由计算节点本地自动终止 |
+| Cubestor 回滚后再做 `fs-only` 快照 | **上游边界**：与 v0.8.0 XFS 类似，完整回滚后立刻在同一 Cubestor 沙箱创建 `fs-only` 快照会返回 `snapshot_filesystem_only_rootfs_unsupported` |
+
+### Adapter v0.9.0 新能力与实测
+
+在保持原有安全模型（不向模型暴露真实 `sandbox_id` / `volume_id`、租户隔离、审计闭环）的前提下，Adapter 新增四项受治理的 v0.9.0 能力并覆盖 HTTP API、MCP、Hermes、OpenClaw 与 DSH 插件：
+
+1. **受治理的动态规格扩容**（`acquire` 与 `fork` 可选 `cpu_count` / `memory_mb` / `rootfs_size`）：由 profile 的 `max_cpu_count` / `max_memory_mb` / `max_rootfs_size` fail-closed 兜底；同会话冲突返回 `409 session_resource_conflict`；`fs-only` 快照分支显式拒绝 `rootfs_size`（`409 checkpoint_rootfs_resize_unsupported`）。
+2. **受治理的快照 TTL**（`checkpoint` 可选 `ttl_seconds`）：支持 profile 默认值与上限控制，持久化并回传 `ttl_seconds` 与 `expires_at`。
+3. **受治理的运行中卷热挂载**（`POST /v1/leases/{lease_ref}/volumes/attach` / MCP `cube_volume_attach`）：仅按 profile 预声明的 opaque 卷别名挂载，不泄露底层 `volume_id`，强制遵守 profile 的 `read_only` 下限。
+4. **v0.9.0 运行规格自省与能力发现**：`lease_status` 返回 `runtime_spec`（`cpu_milli`、`memory_mb`、`disk_size_mb`、`backend`、`envd_version`），`discover` 暴露 `dynamic_resources` 与 `volume_hot_attach` 能力标识。
+
+[脱敏验收结果](evidence/v090-adapter-aik8s-2026-12-11.json)；
+[可重复执行的实测脚本](../tests/acceptance/cubesandbox_v090_adapter_live.py)。
+
+### English summary
+
+The local Kubernetes test cluster was upgraded in place from CubeSandbox v0.8.0 to v0.9.0
+(Pod networking, CubeCubestor + CubeJuiceFS enabled, migrated to per-node StatefulSets via
+`cube-node-operator`, legacy `cube-lifecycle-manager` removed), passing all 8 upstream Helm
+test suites and preserving all 5 pre-existing templates via `cubemastercli tpl redo`. The
+Adapter SDK was bumped to `cubesandbox==0.9.0` with full backward compatibility and four
+governed v0.9.0 additions: dynamic CPU/memory/rootfs scale-up ceilings, checkpoint
+`ttl_seconds`/`expires_at`, alias-based live volume hot-attach (`volume:attach` /
+`cube_volume_attach`), and `runtime_spec` introspection. Two upstream v0.9.0 Cubestor
+boundaries were observed live: (1) memory-resized Cubestor sandboxes reject `pause`/`fork`
+with `cubestor memory resize is not supported` (XFS succeeds), and (2) taking an `fs-only`
+snapshot immediately after a full rollback on Cubestor fails with
+`snapshot_filesystem_only_rootfs_unsupported`.
 
 ## v0.8.0：Adapter 兼容性和快照实测（2026-11-14）
 

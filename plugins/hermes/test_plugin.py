@@ -96,6 +96,7 @@ class HermesPluginTest(unittest.TestCase):
                 "cube_job_resume",
                 "cube_checkpoint_list",
                 "cube_checkpoint_delete",
+                "cube_volume_attach",
             },
         )
         self.assertEqual(result["executor"], "cubesandbox-microvm")
@@ -116,14 +117,22 @@ class HermesPluginTest(unittest.TestCase):
         self.assertEqual(len(calls), 4)
         with mock.patch.dict(os.environ, {"CUBE_ADAPTER_TOKEN": "test-token"}, clear=False):
             with mock.patch("plugins.hermes.urlopen", side_effect=fake_urlopen):
-                context.tools["cube_checkpoint"]["handler"]({"mode": "fs-only"}, task_id="session")
+                context.tools["cube_checkpoint"]["handler"](
+                    {"mode": "fs-only", "ttl_seconds": 600}, task_id="session"
+                )
                 context.tools["cube_checkpoint_list"]["handler"]({}, task_id="session")
+                context.tools["cube_volume_attach"]["handler"](
+                    {"volume": "datasets-ro", "read_only": True}, task_id="session"
+                )
                 context.tools["cube_checkpoint_delete"]["handler"](
                     {"checkpoint_ref": "checkpoint_0123456789abcdefabcd"}, task_id="session"
                 )
         self.assertEqual(calls[5][1]["mode"], "fs-only")
+        self.assertEqual(calls[5][1]["ttl_seconds"], 600)
         self.assertTrue(calls[7][0].endswith("/checkpoints/list"))
-        self.assertTrue(calls[9][0].endswith("/checkpoints/checkpoint_0123456789abcdefabcd/delete"))
+        self.assertTrue(calls[9][0].endswith("/volumes/attach"))
+        self.assertEqual(calls[9][1]["volume"], "datasets-ro")
+        self.assertTrue(calls[11][0].endswith("/checkpoints/checkpoint_0123456789abcdefabcd/delete"))
 
     def test_missing_token_hides_tools_and_returns_redacted_error(self):
         context = FakeContext({"token_env": "MISSING_CUBE_TOKEN"})

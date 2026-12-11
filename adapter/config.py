@@ -16,6 +16,15 @@ import yaml
 PROFILE_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
 TENANT_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 ENV_REF_RE = re.compile(r"^\$\{ENV:([A-Za-z_][A-Za-z0-9_]*)\}$")
+ROOTFS_SIZE_RE = re.compile(r"^([1-9][0-9]*)(Mi|Gi|Ti|Pi)$")
+ROOTFS_UNIT_MIB = {
+    "Mi": 1,
+    "Gi": 1024,
+    "Ti": 1024 * 1024,
+    "Pi": 1024 * 1024 * 1024,
+}
+MAX_ROOTFS_MIB = 1024 * 1024 * 1024  # 1Pi
+ATTACHABLE_VOLUME_FIELDS = frozenset({"name", "volume_id", "mount_path", "read_only"})
 WORKSPACE_FIELDS = frozenset(
     {
         "mode",
@@ -43,6 +52,15 @@ PROFILE_FIELDS = frozenset(
         "workspace",
         "checkpoints_enabled",
         "allow_checkpoint_with_mounts",
+        "default_checkpoint_ttl_seconds",
+        "max_checkpoint_ttl_seconds",
+        "default_cpu_count",
+        "max_cpu_count",
+        "default_memory_mb",
+        "max_memory_mb",
+        "default_rootfs_size",
+        "max_rootfs_size",
+        "attachable_volumes",
         "backend_id",
         "template_preset",
         "mcp_policy",
@@ -83,7 +101,49 @@ def _positive_int(name: str, value: Any, *, minimum: int = 1) -> int:
 def _optional_positive_int(name: str, value: Any) -> Optional[int]:
     if value in (None, ""):
         return None
+    if isinstance(value, bool):
+        raise RuntimeError(f"{name} must be an integer")
     return _positive_int(name, value)
+
+
+def parse_rootfs_size_mib(name: str, value: Any) -> tuple[str, int]:
+    """Parse a CubeSandbox v0.9 rootfsSize quantity (positive 512Mi multiple up to 1Pi)."""
+    if not isinstance(value, str):
+        raise RuntimeError(f"{name} must be a Kubernetes size string such as 4Gi or 2560Mi")
+    trimmed = value.strip()
+    match = ROOTFS_SIZE_RE.fullmatch(trimmed)
+    if not match:
+        raise RuntimeError(f"{name} must be a Kubernetes size string using Mi, Gi, Ti, or Pi")
+    amount = int(match.group(1))
+    mib = amount * ROOTFS_UNIT_MIB[match.group(2)]
+    if mib < 512 or mib % 512 != 0 or mib > MAX_ROOTFS_MIB:
+        raise RuntimeError(f"{name} must be a positive multiple of 512Mi up to 1Pi")
+    return trimmed, mib
+
+
+def _optional_millicores(name: str, value: Any) -> Optional[int]:
+    parsed = _optional_positive_int(name, value)
+    if parsed is None:
+        return None
+    if parsed % 1000 != 0:
+        raise RuntimeError(f"{name} must be a whole-core millicore multiple of 1000 (e.g. 2000)")
+    return parsed
+
+
+def _optional_memory_mb(name: str, value: Any) -> Optional[int]:
+    parsed = _optional_positive_int(name, value)
+    if parsed is None:
+        return None
+    if parsed < 128:
+        raise RuntimeError(f"{name} must be at least 128 MiB")
+    return parsed
+
+
+def _optional_rootfs_size(name: str, value: Any) -> Optional[str]:
+    if value in (None, ""):
+        return None
+    trimmed, _ = parse_rootfs_size_mib(name, value)
+    return trimmed
 
 
 def _boolean(name: str, value: Any) -> bool:
@@ -174,6 +234,75 @@ class WorkspaceConfig:
 
 
 @dataclass(frozen=True)
+class AttachableVolumeConfig:
+    """Operator-owned volume that callers may hot-attach by opaque alias."""
+
+    name: str
+    volume_id: str
+    mount_path: str
+    read_only: bool = True
+
+    @classmethod
+    def from_list(cls, profile_name: str, value: Any) -> tuple["AttachableVolumeConfig", ...]:
+        if value in (None, [], ()):
+            return ()
+        if not isinstance(value, (list, tuple)):
+            raise RuntimeError(f"profile {profile_name}.attachable_volumes must be a list")
+        items: list[AttachableVolumeConfig] = []
+        seen_names: set[str] = set()
+        seen_paths: set[str] = set()
+        for idx, raw in enumerate(value):
+            if not isinstance(raw, Mapping):
+                raise RuntimeError(
+                    f"profile {profile_name}.attachable_volumes[{idx}] must be an object"
+                )
+            unknown = set(raw) - ATTACHABLE_VOLUME_FIELDS
+            if unknown:
+                raise RuntimeError(
+                    f"profile {profile_name}.attachable_volumes[{idx}] contains unsupported fields: "
+                    + ", ".join(sorted(str(item) for item in unknown))
+                )
+            alias = raw.get("name")
+            if not isinstance(alias, str) or not PROFILE_NAME_RE.fullmatch(alias):
+                raise RuntimeError(
+                    f"profile {profile_name}.attachable_volumes[{idx}].name is invalid"
+                )
+            if alias in seen_names:
+                raise RuntimeError(
+                    f"profile {profile_name}.attachable_volumes has duplicate alias {alias!r}"
+                )
+            volume_id = _resolve_env_refs(raw.get("volume_id"))
+            if not isinstance(volume_id, str) or not volume_id.strip():
+                raise RuntimeError(
+                    f"profile {profile_name}.attachable_volumes[{idx}] requires volume_id"
+                )
+            mount_path = str(raw.get("mount_path") or "")
+            if not mount_path.startswith("/") or mount_path == "/" or ".." in Path(mount_path).parts:
+                raise RuntimeError(
+                    f"profile {profile_name}.attachable_volumes[{idx}].mount_path must be an absolute safe path"
+                )
+            if mount_path in seen_paths:
+                raise RuntimeError(
+                    f"profile {profile_name}.attachable_volumes has duplicate mount_path {mount_path!r}"
+                )
+            read_only = _boolean(
+                f"profile {profile_name}.attachable_volumes[{idx}].read_only",
+                raw.get("read_only", True),
+            )
+            seen_names.add(alias)
+            seen_paths.add(mount_path)
+            items.append(
+                cls(
+                    name=alias,
+                    volume_id=volume_id.strip(),
+                    mount_path=mount_path,
+                    read_only=read_only,
+                )
+            )
+        return tuple(items)
+
+
+@dataclass(frozen=True)
 class ProfileConfig:
     """A platform-owned sandbox policy selectable only by name."""
 
@@ -194,6 +323,15 @@ class ProfileConfig:
     workspace: WorkspaceConfig = field(default_factory=WorkspaceConfig)
     checkpoints_enabled: bool = False
     allow_checkpoint_with_mounts: bool = False
+    default_checkpoint_ttl_seconds: Optional[int] = None
+    max_checkpoint_ttl_seconds: Optional[int] = None
+    default_cpu_count: Optional[int] = None
+    max_cpu_count: Optional[int] = None
+    default_memory_mb: Optional[int] = None
+    max_memory_mb: Optional[int] = None
+    default_rootfs_size: Optional[str] = None
+    max_rootfs_size: Optional[str] = None
+    attachable_volumes: tuple[AttachableVolumeConfig, ...] = ()
     backend_id: str = "default"
     template_preset: Optional[str] = None
     mcp_policy: Optional[str] = None
@@ -255,6 +393,61 @@ class ProfileConfig:
             ):
                 raise RuntimeError(f"profile {name!r} has an invalid {key}")
 
+        default_checkpoint_ttl_seconds = _optional_positive_int(
+            f"profile {name}.default_checkpoint_ttl_seconds",
+            merged.get("default_checkpoint_ttl_seconds"),
+        )
+        max_checkpoint_ttl_seconds = _optional_positive_int(
+            f"profile {name}.max_checkpoint_ttl_seconds",
+            merged.get("max_checkpoint_ttl_seconds"),
+        )
+        if (
+            default_checkpoint_ttl_seconds is not None
+            and max_checkpoint_ttl_seconds is not None
+            and default_checkpoint_ttl_seconds > max_checkpoint_ttl_seconds
+        ):
+            raise RuntimeError(
+                f"profile {name!r} default_checkpoint_ttl_seconds exceeds max_checkpoint_ttl_seconds"
+            )
+        default_cpu_count = _optional_millicores(
+            f"profile {name}.default_cpu_count", merged.get("default_cpu_count")
+        )
+        max_cpu_count = _optional_millicores(
+            f"profile {name}.max_cpu_count", merged.get("max_cpu_count")
+        )
+        if (
+            default_cpu_count is not None
+            and max_cpu_count is not None
+            and default_cpu_count > max_cpu_count
+        ):
+            raise RuntimeError(f"profile {name!r} default_cpu_count exceeds max_cpu_count")
+        default_memory_mb = _optional_memory_mb(
+            f"profile {name}.default_memory_mb", merged.get("default_memory_mb")
+        )
+        max_memory_mb = _optional_memory_mb(
+            f"profile {name}.max_memory_mb", merged.get("max_memory_mb")
+        )
+        if (
+            default_memory_mb is not None
+            and max_memory_mb is not None
+            and default_memory_mb > max_memory_mb
+        ):
+            raise RuntimeError(f"profile {name!r} default_memory_mb exceeds max_memory_mb")
+        default_rootfs_size = _optional_rootfs_size(
+            f"profile {name}.default_rootfs_size", merged.get("default_rootfs_size")
+        )
+        max_rootfs_size = _optional_rootfs_size(
+            f"profile {name}.max_rootfs_size", merged.get("max_rootfs_size")
+        )
+        if default_rootfs_size is not None and max_rootfs_size is not None:
+            if (
+                parse_rootfs_size_mib(f"profile {name}.default_rootfs_size", default_rootfs_size)[1]
+                > parse_rootfs_size_mib(f"profile {name}.max_rootfs_size", max_rootfs_size)[1]
+            ):
+                raise RuntimeError(
+                    f"profile {name!r} default_rootfs_size exceeds max_rootfs_size"
+                )
+
         return cls(
             name=name,
             template=template,
@@ -306,6 +499,17 @@ class ProfileConfig:
             allow_checkpoint_with_mounts=_boolean(
                 f"profile {name}.allow_checkpoint_with_mounts",
                 merged.get("allow_checkpoint_with_mounts", False),
+            ),
+            default_checkpoint_ttl_seconds=default_checkpoint_ttl_seconds,
+            max_checkpoint_ttl_seconds=max_checkpoint_ttl_seconds,
+            default_cpu_count=default_cpu_count,
+            max_cpu_count=max_cpu_count,
+            default_memory_mb=default_memory_mb,
+            max_memory_mb=max_memory_mb,
+            default_rootfs_size=default_rootfs_size,
+            max_rootfs_size=max_rootfs_size,
+            attachable_volumes=AttachableVolumeConfig.from_list(
+                name, merged.get("attachable_volumes")
             ),
         )
 

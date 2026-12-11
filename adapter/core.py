@@ -33,7 +33,7 @@ from .audit_journal import AuditUnavailable
 from .audited import LEASE_RECOVERY_ACTIONS, _action, _exec_lock, audited_adapter
 from .auth import Authenticator, AuthFailure
 from .backend_config import BackendConfig, BackendRegistry
-from .config import AdapterConfig, AuthContext, ProfileConfig
+from .config import AdapterConfig, AuthContext, ProfileConfig, parse_rootfs_size_mib
 from .mcp_policy import GatewayClient, load_mcp_policies
 from .metrics import AdapterMetrics
 from .state import (
@@ -48,7 +48,7 @@ from .state import (
 from .task_config import TaskOutputConfig, TaskTemplateConfig
 from .template_config import load_template_presets
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 MAX_BODY_BYTES = 16 * 1024 * 1024
 MAX_COMMAND_BYTES = 16 * 1024
 MAX_FILE_BYTES = 256 * 1024
@@ -304,6 +304,19 @@ class CubeAdapter:
                     raise AdapterError(
                         409, "session_policy_conflict", "session is bound to a different policy"
                     )
+                req_cpu, req_mem, req_rootfs = self._resolve_resource_request(
+                    profile, body, apply_defaults=False
+                )
+                if (
+                    (req_cpu is not None and req_cpu != existing.cpu_count)
+                    or (req_mem is not None and req_mem != existing.memory_mb)
+                    or (req_rootfs is not None and req_rootfs != existing.rootfs_size)
+                ):
+                    raise AdapterError(
+                        409,
+                        "session_resource_conflict",
+                        "active session is already bound to different resource limits",
+                    )
                 self._backend(existing)
                 reused = self._reuse_or_expire_lease(existing, request_id, started)
                 if reused is not None:
@@ -321,6 +334,9 @@ class CubeAdapter:
                     "tenant active lease quota has been reached",
                 )
 
+            cpu_count, memory_mb, rootfs_size = self._resolve_resource_request(
+                profile, body, apply_defaults=True
+            )
             volume, volume_id, volume_owned, volume_mounts = self._workspace(
                 profile, auth, session_hash
             )
@@ -339,6 +355,12 @@ class CubeAdapter:
                     "policy": profile.name,
                 },
             }
+            if cpu_count is not None:
+                create_args["cpu_count"] = cpu_count
+            if memory_mb is not None:
+                create_args["memory_mb"] = memory_mb
+            if rootfs_size is not None:
+                create_args["rootfs_size"] = rootfs_size
             if profile.distribution_scope:
                 create_args["distribution_scope"] = list(profile.distribution_scope)
             if volume_mounts:
@@ -417,12 +439,22 @@ class CubeAdapter:
                 backend_fingerprint=backend.fingerprint,
                 template_version=preset.version if preset is not None else None,
                 mcp_gateway_token=gateway_token,
+                cpu_count=cpu_count,
+                memory_mb=memory_mb,
+                rootfs_size=rootfs_size,
             )
             self.state.put_lease(lease)
             with self._handles_lock:
                 self._handles[lease.lease_ref] = sandbox
             result = self._lease_result(lease, reused=False)
-            self._audit(lease, "acquire", request_id, "ok", started, reused=False)
+            audit_extra: Dict[str, Any] = {"reused": False}
+            if cpu_count is not None:
+                audit_extra["cpu_count"] = cpu_count
+            if memory_mb is not None:
+                audit_extra["memory_mb"] = memory_mb
+            if rootfs_size is not None:
+                audit_extra["rootfs_size"] = rootfs_size
+            self._audit(lease, "acquire", request_id, "ok", started, **audit_extra)
             self._refresh_gauges()
             return result
 
@@ -440,8 +472,16 @@ class CubeAdapter:
             try:
                 sandbox = self._sandbox(record)
                 info = sandbox.get_info()
-                live_state = str(info.get("state") or record.state)
+                raw_state = getattr(info, "state", None)
+                if raw_state is None and isinstance(info, dict):
+                    raw_state = info.get("state")
+                live_state = (
+                    str(getattr(raw_state, "value", raw_state)) if raw_state else record.state
+                )
                 record.state = live_state
+                runtime_spec = self._extract_runtime_spec(info)
+                if runtime_spec:
+                    record.runtime_spec = runtime_spec
                 record.last_used_at = time.time()
                 self.state.put_lease(record)
             except SandboxNotFoundError:
@@ -453,7 +493,7 @@ class CubeAdapter:
                 record.last_error = type(error).__name__
                 self.state.put_lease(record)
         profile = self.profiles[record.profile]
-        return {
+        status_payload: Dict[str, Any] = {
             "executor": "cubesandbox-microvm",
             "lease_ref": record.lease_ref,
             "sandbox_ref": record.sandbox_ref,
@@ -465,7 +505,8 @@ class CubeAdapter:
             "expires_in_seconds": max(
                 0, int(profile.lease_idle_ttl_seconds - (time.time() - record.last_used_at))
             ),
-            "volume_attached": bool(record.volume_id),
+            "volume_attached": bool(record.volume_id or record.attached_volumes),
+            "attached_volumes": list(record.attached_volumes),
             "jobs": len(self.state.list_jobs(lease_ref=record.lease_ref)),
             "checkpoints": len(self.state.list_checkpoints(record.lease_ref)),
             "recoverable": self.state.durable,
@@ -475,6 +516,12 @@ class CubeAdapter:
                 self.audit.journal and self.audit.journal.lease_quarantined(lease_ref)
             ),
         }
+        resources = self._lease_resources(record)
+        if resources:
+            status_payload["resources"] = resources
+        if record.runtime_spec:
+            status_payload["runtime_spec"] = dict(record.runtime_spec)
+        return status_payload
 
     def list_leases(self, auth: Optional[AuthContext] = None) -> Dict[str, Any]:
         auth = auth or _default_auth()
@@ -1197,12 +1244,16 @@ class CubeAdapter:
         mode = body.get("mode", "full")
         if mode not in ("full", "fs-only"):
             raise AdapterError(400, "invalid_checkpoint_mode", "mode must be full or fs-only")
+        ttl_seconds = self._resolve_checkpoint_ttl(profile, body)
         request_id = _request_id(body.get("request_id"))
         started = time.perf_counter()
         with self._lease_lock(record, max(180, self.config.lock_ttl_seconds)):
-            snapshot = self._sandbox(record).create_snapshot(
-                name=name, **({"mode": "fs-only"} if mode == "fs-only" else {})
-            )
+            snapshot_kwargs: Dict[str, Any] = {}
+            if mode == "fs-only":
+                snapshot_kwargs["mode"] = "fs-only"
+            if ttl_seconds is not None:
+                snapshot_kwargs["ttl_seconds"] = ttl_seconds
+            snapshot = self._sandbox(record).create_snapshot(name=name, **snapshot_kwargs)
             if mode == "fs-only" and getattr(snapshot, "mode", None) != "fs-only":
                 self._snapshot_deleter(str(snapshot.snapshot_id), **self._backend(record).kwargs())
                 raise AdapterError(
@@ -1210,6 +1261,7 @@ class CubeAdapter:
                     "checkpoint_mode_mismatch",
                     "backend did not confirm an fs-only snapshot; the returned snapshot was deleted",
                 )
+            expires_at = getattr(snapshot, "expires_at", None)
             checkpoint = CheckpointRecord(
                 checkpoint_ref=f"checkpoint_{uuid.uuid4().hex[:20]}",
                 backend_id=record.backend_id,
@@ -1218,17 +1270,21 @@ class CubeAdapter:
                 snapshot_id=str(snapshot.snapshot_id),
                 name=name,
                 mode=mode,
+                ttl_seconds=ttl_seconds,
+                expires_at=str(expires_at) if expires_at else None,
             )
             self.state.put_checkpoint(checkpoint)
             self._touch(record, "running")
+        audit_extra: Dict[str, Any] = {"checkpoint_ref": checkpoint.checkpoint_ref, "mode": mode}
+        if ttl_seconds is not None:
+            audit_extra["ttl_seconds"] = ttl_seconds
         self._audit(
             record,
             "checkpoint_create",
             request_id,
             "ok",
             started,
-            checkpoint_ref=checkpoint.checkpoint_ref,
-            mode=mode,
+            **audit_extra,
         )
         return self._checkpoint_result(checkpoint, record, request_id)
 
@@ -1373,13 +1429,22 @@ class CubeAdapter:
                     "lease_quota_exceeded",
                     "tenant active lease quota has been reached",
                 )
-            sandbox = self._sandbox_factory(
-                template=checkpoint.snapshot_id,
-                timeout=profile.sandbox_timeout_seconds,
-                lifecycle=profile.lifecycle,
-                allow_internet_access=profile.allow_internet_access,
-                network=profile.network,
-                metadata={
+            cpu_count, memory_mb, rootfs_size = self._resolve_resource_request(
+                profile, body, apply_defaults=False
+            )
+            if checkpoint.mode == "fs-only" and rootfs_size is not None:
+                raise AdapterError(
+                    409,
+                    "checkpoint_rootfs_resize_unsupported",
+                    "rootfs_size expansion is not supported when forking an fs-only checkpoint",
+                )
+            fork_create_args: Dict[str, Any] = {
+                "template": checkpoint.snapshot_id,
+                "timeout": profile.sandbox_timeout_seconds,
+                "lifecycle": profile.lifecycle,
+                "allow_internet_access": profile.allow_internet_access,
+                "network": profile.network,
+                "metadata": {
                     "runtime": source.runtime,
                     "purpose": "agent-adapter-fork",
                     "tenant": _digest(source.tenant_id, 16),
@@ -1387,13 +1452,17 @@ class CubeAdapter:
                     "policy": profile.name,
                     "checkpoint": checkpoint.checkpoint_ref,
                 },
-                **(
-                    {"distribution_scope": list(profile.distribution_scope)}
-                    if profile.distribution_scope
-                    else {}
-                ),
-                **self._backend(source).kwargs(),
-            )
+            }
+            if profile.distribution_scope:
+                fork_create_args["distribution_scope"] = list(profile.distribution_scope)
+            if cpu_count is not None:
+                fork_create_args["cpu_count"] = cpu_count
+            if memory_mb is not None:
+                fork_create_args["memory_mb"] = memory_mb
+            if rootfs_size is not None:
+                fork_create_args["rootfs_size"] = rootfs_size
+            fork_create_args.update(self._backend(source).kwargs())
+            sandbox = self._sandbox_factory(**fork_create_args)
             forked = LeaseRecord(
                 lease_ref=f"lease_{uuid.uuid4().hex[:20]}",
                 tenant_id=source.tenant_id,
@@ -1406,6 +1475,9 @@ class CubeAdapter:
                 backend_id=source.backend_id,
                 backend_fingerprint=source.backend_fingerprint,
                 template_version=source.template_version,
+                cpu_count=cpu_count if cpu_count is not None else source.cpu_count,
+                memory_mb=memory_mb if memory_mb is not None else source.memory_mb,
+                rootfs_size=rootfs_size if rootfs_size is not None else source.rootfs_size,
             )
             self.state.put_lease(forked)
             with self._handles_lock:
@@ -1424,6 +1496,83 @@ class CubeAdapter:
             **self._lease_result(forked, reused=False),
             "request_id": request_id,
             "checkpoint_ref": checkpoint_ref,
+        }
+
+    # Live volume hot-attach (CubeSandbox v0.9+) ---------------------
+
+    def volume_attach(
+        self,
+        lease_ref: str,
+        body: Dict[str, Any],
+        auth: Optional[AuthContext] = None,
+    ) -> Dict[str, Any]:
+        auth = auth or _default_auth()
+        record = self._lease(lease_ref, auth)
+        profile = self.profiles[record.profile]
+        alias = _required_string(body, "volume", 64)
+        entry = next((item for item in profile.attachable_volumes if item.name == alias), None)
+        if entry is None:
+            raise AdapterError(403, "volume_denied", "volume is not allowed by profile")
+        requested_ro = body.get("read_only")
+        if requested_ro is not None and not isinstance(requested_ro, bool):
+            raise AdapterError(400, "invalid_read_only", "read_only must be a boolean")
+        if entry.read_only and requested_ro is False:
+            raise AdapterError(
+                403,
+                "volume_read_only_required",
+                "profile requires this volume to be mounted read-only",
+            )
+        effective_read_only = entry.read_only if requested_ro is None else requested_ro
+        request_id = _request_id(body.get("request_id"))
+        started = time.perf_counter()
+        with self._lease_lock(record, max(120, self.config.lock_ttl_seconds)):
+            if any(
+                item.get("name") == entry.name or item.get("mount_path") == entry.mount_path
+                for item in record.attached_volumes
+            ):
+                raise AdapterError(
+                    409,
+                    "volume_already_attached",
+                    "volume or mount path is already attached to this lease",
+                )
+            sandbox = self._sandbox(record)
+            attach_fn = getattr(sandbox, "attach_volume", None)
+            if not callable(attach_fn):
+                raise AdapterError(
+                    501,
+                    "volume_hot_attach_unsupported",
+                    "installed CubeSandbox SDK does not support live volume hot-attach",
+                )
+            try:
+                attach_fn(entry.volume_id, entry.mount_path, read_only=effective_read_only)
+            except SandboxNotFoundError as error:
+                raise AdapterError(
+                    410, "sandbox_expired", "sandbox no longer exists; acquire a new lease"
+                ) from error
+            attachment = {
+                "name": entry.name,
+                "mount_path": entry.mount_path,
+                "read_only": effective_read_only,
+            }
+            record.attached_volumes = [*record.attached_volumes, attachment]
+            self._touch(record, "running")
+        self._audit(
+            record,
+            "volume_attach",
+            request_id,
+            "ok",
+            started,
+            volume_alias=entry.name,
+            mount_path=entry.mount_path,
+            read_only=effective_read_only,
+        )
+        return {
+            "executor": "cubesandbox-microvm",
+            "lease_ref": record.lease_ref,
+            "sandbox_ref": record.sandbox_ref,
+            "request_id": request_id,
+            "volume": attachment,
+            "attached_volumes": list(record.attached_volumes),
         }
 
     # Approved trusted tasks ---------------------------------------
@@ -1765,11 +1914,69 @@ class CubeAdapter:
                             "not_allowed" if not auth.permits_action("checkpoint:create")
                             else "available" if profile.checkpoints_enabled else "disabled"
                         ),
+                        "dynamic_resources": (
+                            "available"
+                            if (
+                                profile.max_cpu_count is not None
+                                or profile.max_memory_mb is not None
+                                or profile.max_rootfs_size is not None
+                            )
+                            else "disabled"
+                        ),
+                        "volume_hot_attach": (
+                            "not_allowed"
+                            if not auth.permits_action("volume:attach")
+                            else "available"
+                            if profile.attachable_volumes
+                            else "disabled"
+                        ),
                         "cross_node_restore": "not_verified",
                         "persistent_artifacts": "not_verified",
                         "interactive_terminal": "available" if auth.permits_action("pty:create") else "not_allowed",
                         "mcp": "available" if profile.mcp_policy and auth.permits_action("mcp:call") else "not_allowed" if not auth.permits_action("mcp:call") else "disabled",
                     },
+                    **(
+                        {
+                            "resource_limits": {
+                                k: v
+                                for k, v in {
+                                    "default_cpu_count": profile.default_cpu_count,
+                                    "max_cpu_count": profile.max_cpu_count,
+                                    "default_memory_mb": profile.default_memory_mb,
+                                    "max_memory_mb": profile.max_memory_mb,
+                                    "default_rootfs_size": profile.default_rootfs_size,
+                                    "max_rootfs_size": profile.max_rootfs_size,
+                                }.items()
+                                if v is not None
+                            }
+                        }
+                        if any(
+                            v is not None
+                            for v in (
+                                profile.default_cpu_count,
+                                profile.max_cpu_count,
+                                profile.default_memory_mb,
+                                profile.max_memory_mb,
+                                profile.default_rootfs_size,
+                                profile.max_rootfs_size,
+                            )
+                        )
+                        else {}
+                    ),
+                    **(
+                        {
+                            "attachable_volumes": [
+                                {
+                                    "name": item.name,
+                                    "mount_path": item.mount_path,
+                                    "read_only": item.read_only,
+                                }
+                                for item in profile.attachable_volumes
+                            ]
+                        }
+                        if profile.attachable_volumes
+                        else {}
+                    ),
                 }
                 for profile in self.profiles.values()
                 if auth.permits_profile(profile.name)
@@ -2885,7 +3092,7 @@ table{{width:100%;border-collapse:collapse;background:#fff}}th,td{{padding:12px;
     def _require_checkpoints(self, profile: ProfileConfig, record: LeaseRecord) -> None:
         if not profile.checkpoints_enabled:
             raise AdapterError(403, "checkpoint_denied", "checkpoints are disabled by profile")
-        if record.volume_id and not profile.allow_checkpoint_with_mounts:
+        if (record.volume_id or record.attached_volumes) and not profile.allow_checkpoint_with_mounts:
             raise AdapterError(
                 409,
                 "checkpoint_with_mount_denied",
@@ -2893,12 +3100,148 @@ table{{width:100%;border-collapse:collapse;background:#fff}}th,td{{padding:12px;
             )
 
     @staticmethod
+    def _resolve_checkpoint_ttl(profile: ProfileConfig, body: Dict[str, Any]) -> Optional[int]:
+        raw_ttl = body.get("ttl_seconds")
+        if raw_ttl is not None:
+            if isinstance(raw_ttl, bool) or not isinstance(raw_ttl, int) or raw_ttl < 1:
+                raise AdapterError(
+                    400, "invalid_checkpoint_ttl", "ttl_seconds must be a positive integer"
+                )
+            if (
+                profile.max_checkpoint_ttl_seconds is not None
+                and raw_ttl > profile.max_checkpoint_ttl_seconds
+            ):
+                raise AdapterError(
+                    403,
+                    "checkpoint_ttl_exceeded",
+                    "requested checkpoint ttl_seconds exceeds profile maximum",
+                )
+            return raw_ttl
+        if profile.default_checkpoint_ttl_seconds is not None:
+            return profile.default_checkpoint_ttl_seconds
+        if profile.max_checkpoint_ttl_seconds is not None:
+            return profile.max_checkpoint_ttl_seconds
+        return None
+
+    @staticmethod
+    def _resolve_resource_request(
+        profile: ProfileConfig, body: Dict[str, Any], *, apply_defaults: bool
+    ) -> Tuple[Optional[int], Optional[int], Optional[str]]:
+        raw_cpu = body.get("cpu_count")
+        cpu_count: Optional[int] = None
+        if raw_cpu is not None:
+            if isinstance(raw_cpu, bool) or not isinstance(raw_cpu, int) or raw_cpu < 1000 or raw_cpu % 1000 != 0:
+                raise AdapterError(
+                    400,
+                    "invalid_cpu_count",
+                    "cpu_count must be a positive whole-core millicore multiple of 1000",
+                )
+            if profile.max_cpu_count is None:
+                raise AdapterError(
+                    403,
+                    "resource_override_denied",
+                    "cpu_count override is not enabled by profile",
+                )
+            if raw_cpu > profile.max_cpu_count:
+                raise AdapterError(
+                    403,
+                    "resource_limit_exceeded",
+                    "requested cpu_count exceeds profile maximum",
+                )
+            cpu_count = raw_cpu
+        elif apply_defaults:
+            cpu_count = profile.default_cpu_count
+
+        raw_mem = body.get("memory_mb")
+        memory_mb: Optional[int] = None
+        if raw_mem is not None:
+            if isinstance(raw_mem, bool) or not isinstance(raw_mem, int) or raw_mem < 128:
+                raise AdapterError(
+                    400,
+                    "invalid_memory_mb",
+                    "memory_mb must be an integer of at least 128 MiB",
+                )
+            if profile.max_memory_mb is None:
+                raise AdapterError(
+                    403,
+                    "resource_override_denied",
+                    "memory_mb override is not enabled by profile",
+                )
+            if raw_mem > profile.max_memory_mb:
+                raise AdapterError(
+                    403,
+                    "resource_limit_exceeded",
+                    "requested memory_mb exceeds profile maximum",
+                )
+            memory_mb = raw_mem
+        elif apply_defaults:
+            memory_mb = profile.default_memory_mb
+
+        raw_rootfs = body.get("rootfs_size")
+        rootfs_size: Optional[str] = None
+        if raw_rootfs is not None:
+            try:
+                normalized_rootfs, mib = parse_rootfs_size_mib("rootfs_size", raw_rootfs)
+            except RuntimeError as error:
+                raise AdapterError(400, "invalid_rootfs_size", str(error)) from error
+            if profile.max_rootfs_size is None:
+                raise AdapterError(
+                    403,
+                    "resource_override_denied",
+                    "rootfs_size override is not enabled by profile",
+                )
+            _, max_mib = parse_rootfs_size_mib("max_rootfs_size", profile.max_rootfs_size)
+            if mib > max_mib:
+                raise AdapterError(
+                    403,
+                    "resource_limit_exceeded",
+                    "requested rootfs_size exceeds profile maximum",
+                )
+            rootfs_size = normalized_rootfs
+        elif apply_defaults:
+            rootfs_size = profile.default_rootfs_size
+
+        return cpu_count, memory_mb, rootfs_size
+
+    @staticmethod
+    def _extract_runtime_spec(info: Any) -> Optional[Dict[str, Any]]:
+        if info is None:
+            return None
+        spec: Dict[str, Any] = {}
+        pairs = (
+            ("cpu_count", "cpuCount"),
+            ("cpu_milli", "cpuMilli"),
+            ("memory_mb", "memoryMB"),
+            ("disk_size_mb", "diskSizeMB"),
+            ("backend", "backend"),
+            ("envd_version", "envdVersion"),
+        )
+        for attr_name, dict_key in pairs:
+            val = getattr(info, attr_name, None)
+            if val is None and isinstance(info, dict):
+                val = info.get(dict_key)
+            if val not in (None, ""):
+                spec[attr_name] = val
+        return spec or None
+
+    @staticmethod
+    def _lease_resources(record: LeaseRecord) -> Optional[Dict[str, Any]]:
+        resources: Dict[str, Any] = {}
+        if record.cpu_count is not None:
+            resources["cpu_count"] = record.cpu_count
+        if record.memory_mb is not None:
+            resources["memory_mb"] = record.memory_mb
+        if record.rootfs_size is not None:
+            resources["rootfs_size"] = record.rootfs_size
+        return resources or None
+
+    @staticmethod
     def _checkpoint_result(
         checkpoint: CheckpointRecord,
         record: LeaseRecord,
         request_id: Optional[str],
     ) -> Dict[str, Any]:
-        result = {
+        result: Dict[str, Any] = {
             "executor": "cubesandbox-microvm",
             "sandbox_ref": record.sandbox_ref,
             "checkpoint_ref": checkpoint.checkpoint_ref,
@@ -2906,13 +3249,17 @@ table{{width:100%;border-collapse:collapse;background:#fff}}th,td{{padding:12px;
             "mode": checkpoint.mode,
             "created_at": _timestamp(checkpoint.created_at),
         }
+        if checkpoint.ttl_seconds is not None:
+            result["ttl_seconds"] = checkpoint.ttl_seconds
+        if checkpoint.expires_at is not None:
+            result["expires_at"] = checkpoint.expires_at
         if request_id is not None:
             result["request_id"] = request_id
         return result
 
     @staticmethod
     def _lease_result(record: LeaseRecord, reused: bool) -> Dict[str, Any]:
-        return {
+        result: Dict[str, Any] = {
             "executor": "cubesandbox-microvm",
             "lease_ref": record.lease_ref,
             "backend_id": record.backend_id,
@@ -2921,8 +3268,14 @@ table{{width:100%;border-collapse:collapse;background:#fff}}th,td{{padding:12px;
             "profile": record.profile,
             "reused": reused,
             "state": record.state,
-            "persistent_workspace": bool(record.volume_id),
+            "persistent_workspace": bool(record.volume_id or record.attached_volumes),
         }
+        resources = CubeAdapter._lease_resources(record)
+        if resources:
+            result["resources"] = resources
+        if record.attached_volumes:
+            result["attached_volumes"] = list(record.attached_volumes)
+        return result
 
     def _audit(
         self,

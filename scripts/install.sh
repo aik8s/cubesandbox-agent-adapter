@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DEFAULT_IMAGE="ghcr.io/aik8s/cubesandbox-agent-adapter:v0.7.0"
+DEFAULT_IMAGE="ghcr.io/aik8s/cubesandbox-agent-adapter:v0.8.0"
 
 die() {
   printf 'error: %s\n' "$*" >&2
@@ -299,7 +299,7 @@ install_openclaw() {
     cube_task_plan cube_task_submit cube_task_status cube_task_result \
     cube_task_cancel cube_task_receipt \
     cube_mcp_list cube_mcp_call cube_renew cube_profiles cube_doctor cube_recover cube_job_resume \
-    cube_checkpoint_list cube_checkpoint_delete
+    cube_checkpoint_list cube_checkpoint_delete cube_volume_attach
   openclaw config validate
   note "OpenClaw integration installed; restart the Gateway"
 }

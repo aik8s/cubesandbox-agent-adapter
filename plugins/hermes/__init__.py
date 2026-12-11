@@ -137,8 +137,14 @@ TOOL_SCHEMAS.update(
         },
         "cube_checkpoint": {
             "name": "cube_checkpoint",
-            "description": "Create a full or fs-only checkpoint; fs-only forks cold and cannot roll back.",
-            "parameters": _object({"name": {"type": "string"}, "mode": {"type": "string", "enum": ["full", "fs-only"]}}),
+            "description": "Create a full or fs-only checkpoint with optional TTL; fs-only forks cold and cannot roll back.",
+            "parameters": _object(
+                {
+                    "name": {"type": "string"},
+                    "mode": {"type": "string", "enum": ["full", "fs-only"]},
+                    "ttl_seconds": {"type": "integer", "minimum": 1},
+                }
+            ),
         },
         "cube_checkpoint_list": {
             "name": "cube_checkpoint_list",
@@ -157,13 +163,27 @@ TOOL_SCHEMAS.update(
         },
         "cube_fork": {
             "name": "cube_fork",
-            "description": "Fork a new lease from a checkpoint.",
+            "description": "Fork a new lease from a checkpoint, with optional governed v0.9 resource overrides.",
             "parameters": _object(
                 {
                     "checkpoint_ref": {"type": "string"},
                     "branch": {"type": "string"},
+                    "cpu_count": {"type": "integer", "minimum": 1000},
+                    "memory_mb": {"type": "integer", "minimum": 128},
+                    "rootfs_size": {"type": "string"},
                 },
                 ["checkpoint_ref"],
+            ),
+        },
+        "cube_volume_attach": {
+            "name": "cube_volume_attach",
+            "description": "Hot-attach a profile-approved persistent volume to a running CubeSandbox v0.9+ lease.",
+            "parameters": _object(
+                {
+                    "volume": {"type": "string"},
+                    "read_only": {"type": "boolean"},
+                },
+                ["volume"],
             ),
         },
     }
@@ -366,6 +386,8 @@ def _handler(
                     path = f"/v1/jobs/{job_ref}/{suffix}"
                 elif operation == "checkpoint":
                     path = f"/v1/leases/{lease['lease_ref']}/checkpoints"
+                elif operation == "volume_attach":
+                    path = f"/v1/leases/{lease['lease_ref']}/volumes/attach"
                 elif operation == "checkpoint_list":
                     path = f"/v1/leases/{lease['lease_ref']}/checkpoints/list"
                 elif operation == "checkpoint_delete":
@@ -505,6 +527,7 @@ def register(ctx: Any) -> None:
         ("cube_job_resume", "job_resume"),
         ("cube_checkpoint_list", "checkpoint_list"),
         ("cube_checkpoint_delete", "checkpoint_delete"),
+        ("cube_volume_attach", "volume_attach"),
     ):
         ctx.register_tool(
             name=name,

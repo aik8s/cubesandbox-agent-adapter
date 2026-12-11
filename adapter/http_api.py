@@ -15,7 +15,9 @@ from .config import AdapterConfig, AuthContext
 from .core import MAX_BODY_BYTES, VERSION, AdapterError, CubeAdapter
 
 ALLOWED_FIELDS: Dict[str, frozenset[str]] = {
-    "acquire": frozenset({"runtime", "session_key", "profile", "request_id"}),
+    "acquire": frozenset(
+        {"runtime", "session_key", "profile", "cpu_count", "memory_mb", "rootfs_size", "request_id"}
+    ),
     "exec": frozenset({"command", "cwd", "timeout_ms", "request_id"}),
     "read": frozenset({"path", "request_id"}),
     "write": frozenset({"path", "content", "request_id"}),
@@ -35,8 +37,11 @@ ALLOWED_FIELDS: Dict[str, frozenset[str]] = {
     "pty_input": frozenset({"data", "request_id"}),
     "pty_resize": frozenset({"rows", "cols", "request_id"}),
     "pty_kill": frozenset({"request_id"}),
-    "checkpoint_create": frozenset({"name", "mode", "request_id"}),
-    "checkpoint_action": frozenset({"branch", "request_id"}),
+    "checkpoint_create": frozenset({"name", "mode", "ttl_seconds", "request_id"}),
+    "checkpoint_action": frozenset(
+        {"branch", "cpu_count", "memory_mb", "rootfs_size", "request_id"}
+    ),
+    "volume_attach": frozenset({"volume", "read_only", "request_id"}),
     "task_plan": frozenset({"template", "parameters", "request_id"}),
     "task_approve": frozenset({"decision", "reason", "request_id"}),
     "mcp_call": frozenset({"name", "arguments", "request_id"}),
@@ -355,6 +360,13 @@ def make_handler(adapter: CubeAdapter) -> type[BaseHTTPRequestHandler]:
                         "kill": adapter.pty_kill,
                     }
                     self._json(200, pty_handlers[action](pty_ref, body, auth))
+                    return
+
+                match = re.fullmatch(r"/v1/leases/([^/]+)/volumes/attach", path)
+                if match:
+                    body = self._body("volume_attach")
+                    adapter.authorize(auth, "volume:attach")
+                    self._json(200, adapter.volume_attach(match.group(1), body, auth))
                     return
 
                 match = re.fullmatch(r"/v1/leases/([^/]+)/checkpoints/list", path)

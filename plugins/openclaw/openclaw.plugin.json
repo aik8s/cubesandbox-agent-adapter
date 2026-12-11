@@ -2,7 +2,7 @@
   "id": "cube-adapter-tools",
   "name": "CubeSandbox Adapter Tools",
   "description": "Run untrusted Agent work in a policy-controlled CubeSandbox MicroVM.",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "activation": {
     "onStartup": true
   },
@@ -57,7 +57,8 @@
       "cube_recover",
       "cube_job_resume",
       "cube_checkpoint_list",
-      "cube_checkpoint_delete"
+      "cube_checkpoint_delete",
+      "cube_volume_attach"
     ]
   }
 }

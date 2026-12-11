@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: CubeSandbox Agent Adapter API
-  version: 0.7.0
+  version: 0.8.0
   description: >-
     Authenticated, tenant-aware execution broker for CubeSandbox microVMs.
     Supports action-scoped identities and approved, schema-validated trusted
@@ -343,6 +343,15 @@ paths:
         - $ref: "#/components/parameters/StreamTimeout"
       responses:
         "200": { $ref: "#/components/responses/EventStream" }
+  /v1/leases/{lease_ref}/volumes/attach:
+    post:
+      operationId: attachVolume
+      parameters: [{ $ref: "#/components/parameters/LeaseRef" }]
+      requestBody: { $ref: "#/components/requestBodies/VolumeAttach" }
+      responses:
+        "200": { $ref: "#/components/responses/JsonSuccess" }
+        "403": { $ref: "#/components/responses/Denied" }
+        "409": { $ref: "#/components/responses/Error" }
   /v1/leases/{lease_ref}/checkpoints:
     parameters: [{ $ref: "#/components/parameters/LeaseRef" }]
     get:
@@ -591,6 +600,11 @@ components:
       content:
         application/json:
           schema: { $ref: "#/components/schemas/CheckpointActionRequest" }
+    VolumeAttach:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/VolumeAttachRequest" }
     TaskPlan:
       required: true
       content:
@@ -659,6 +673,9 @@ components:
         runtime: { type: string, enum: [openclaw, dsh, hermes, mcp] }
         session_key: { type: string, minLength: 1, maxLength: 512 }
         profile: { type: string, default: offline-code }
+        cpu_count: { type: integer, minimum: 1000, description: "Optional whole-core CPU scale-up in millicores (CubeSandbox v0.9+), bounded by profile max_cpu_count." }
+        memory_mb: { type: integer, minimum: 128, description: "Optional memory scale-up in MiB (CubeSandbox v0.9+), bounded by profile max_memory_mb." }
+        rootfs_size: { type: string, pattern: "^[1-9][0-9]*(Mi|Gi|Ti|Pi)$", description: "Optional rootfs expansion quantity in 512Mi increments (CubeSandbox v0.9+), bounded by profile max_rootfs_size." }
         request_id: { $ref: "#/components/schemas/RequestId" }
     ExecRequest:
       type: object
@@ -756,12 +773,24 @@ components:
       properties:
         name: { type: string, minLength: 1, maxLength: 128 }
         mode: { type: string, enum: [full, fs-only], default: full, description: "fs-only saves only the root filesystem; fork cold-starts and rollback is unsupported." }
+        ttl_seconds: { type: integer, minimum: 1, description: "Optional automatic snapshot expiration TTL in seconds (CubeSandbox v0.9+), bounded by profile max_checkpoint_ttl_seconds." }
         request_id: { $ref: "#/components/schemas/RequestId" }
     CheckpointActionRequest:
       type: object
       additionalProperties: false
       properties:
         branch: { type: string, minLength: 1, maxLength: 128 }
+        cpu_count: { type: integer, minimum: 1000, description: "Optional whole-core CPU scale-up in millicores on fork (CubeSandbox v0.9+)." }
+        memory_mb: { type: integer, minimum: 128, description: "Optional memory scale-up in MiB on fork (CubeSandbox v0.9+)." }
+        rootfs_size: { type: string, pattern: "^[1-9][0-9]*(Mi|Gi|Ti|Pi)$", description: "Optional rootfs expansion quantity on full-checkpoint fork (CubeSandbox v0.9+)." }
+        request_id: { $ref: "#/components/schemas/RequestId" }
+    VolumeAttachRequest:
+      type: object
+      additionalProperties: false
+      required: [volume]
+      properties:
+        volume: { type: string, pattern: "^[a-z][a-z0-9-]{0,62}$", description: "Operator-configured volume alias allowed by the lease profile." }
+        read_only: { type: boolean, description: "Optional read-only override; cannot downgrade a profile read_only=true volume to writable." }
         request_id: { $ref: "#/components/schemas/RequestId" }
     TaskPlanRequest:
       type: object

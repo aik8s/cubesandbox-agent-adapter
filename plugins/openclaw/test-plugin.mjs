@@ -46,6 +46,7 @@ try {
       "cube_checkpoint",
       "cube_rollback",
       "cube_fork",
+      "cube_volume_attach",
       "cube_release",
       "cube_task_plan",
       "cube_task_submit",
@@ -68,7 +69,7 @@ try {
   assert.equal(calls[0].body.session_key, "openclaw-session-42");
   assert.equal(calls[1].body.command, "printf remote-ok");
   assert.equal(calls[0].authorization, "Bearer redacted-test-token");
-  const taskPlan = registrations[13].definition({ sessionKey: "openclaw-session-42" });
+  const taskPlan = registrations.find(({ options, definition }) => (options.name || definition.name) === "cube_task_plan").definition({ sessionKey: "openclaw-session-42" });
   await taskPlan.execute(
     "call-2",
     { template: "train-logistic", parameters: { epochs: 10 } },
@@ -86,14 +87,19 @@ try {
   assert.ok(calls[5].url.endsWith("/v1/doctor"));
   assert.equal(calls.length, 6);
   const checkpoint = registrations.find(({ options, definition }) => (options.name || definition.name) === "cube_checkpoint").definition({ sessionKey: "same-session" });
-  await checkpoint.execute("call-5", { name: "proof", mode: "fs-only" }, new AbortController().signal);
+  await checkpoint.execute("call-5", { name: "proof", mode: "fs-only", ttl_seconds: 600 }, new AbortController().signal);
   assert.equal(calls[7].body.mode, "fs-only");
+  assert.equal(calls[7].body.ttl_seconds, 600);
+  const volumeAttach = registrations.find(({ options, definition }) => (options.name || definition.name) === "cube_volume_attach").definition({ sessionKey: "same-session" });
+  await volumeAttach.execute("call-5b", { volume: "datasets-ro", read_only: true }, new AbortController().signal);
+  assert.ok(calls[9].url.endsWith("/volumes/attach"));
+  assert.equal(calls[9].body.volume, "datasets-ro");
   const checkpointList = registrations.find(({ options, definition }) => (options.name || definition.name) === "cube_checkpoint_list").definition({ sessionKey: "same-session" });
   await checkpointList.execute("call-6", {}, new AbortController().signal);
-  assert.ok(calls[9].url.endsWith("/checkpoints/list"));
+  assert.ok(calls[11].url.endsWith("/checkpoints/list"));
   const checkpointDelete = registrations.find(({ options, definition }) => (options.name || definition.name) === "cube_checkpoint_delete").definition({ sessionKey: "same-session" });
   await checkpointDelete.execute("call-7", { checkpoint_ref: "checkpoint_test" }, new AbortController().signal);
-  assert.ok(calls[11].url.endsWith("/checkpoints/checkpoint_test/delete"));
+  assert.ok(calls[13].url.endsWith("/checkpoints/checkpoint_test/delete"));
   console.log("OpenClaw Cube Adapter plugin test: OK");
 } finally {
   globalThis.fetch = originalFetch;

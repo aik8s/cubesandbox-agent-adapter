@@ -187,8 +187,12 @@ const definitions = [
   {
     name: "cube_checkpoint",
     label: "CubeSandbox Checkpoint",
-    description: "Create a full or fs-only checkpoint. fs-only forks cold and cannot roll back.",
-    parameters: object({ name: { type: "string" }, mode: { type: "string", enum: ["full", "fs-only"] } }),
+    description: "Create a full or fs-only checkpoint with optional TTL. fs-only forks cold and cannot roll back.",
+    parameters: object({
+      name: { type: "string" },
+      mode: { type: "string", enum: ["full", "fs-only"] },
+      ttl_seconds: { type: "integer", minimum: 1 },
+    }),
     call: (lease, params) => [`/v1/leases/${lease.lease_ref}/checkpoints`, params],
   },
   {
@@ -204,15 +208,31 @@ const definitions = [
   {
     name: "cube_fork",
     label: "CubeSandbox Fork",
-    description: "Fork a new isolated lease from a checkpoint.",
+    description: "Fork a new isolated lease from a checkpoint, with optional governed v0.9 resource overrides.",
     parameters: object(
-      { checkpoint_ref: { type: "string" }, branch: { type: "string" } },
+      {
+        checkpoint_ref: { type: "string" },
+        branch: { type: "string" },
+        cpu_count: { type: "integer", minimum: 1000 },
+        memory_mb: { type: "integer", minimum: 128 },
+        rootfs_size: { type: "string" },
+      },
       ["checkpoint_ref"],
     ),
     call: (lease, { checkpoint_ref, ...body }) => [
       `/v1/leases/${lease.lease_ref}/checkpoints/${encodeURIComponent(checkpoint_ref)}/fork`,
       body,
     ],
+  },
+  {
+    name: "cube_volume_attach",
+    label: "CubeSandbox Volume Attach",
+    description: "Hot-attach a profile-approved persistent volume to a running CubeSandbox v0.9+ lease.",
+    parameters: object(
+      { volume: { type: "string" }, read_only: { type: "boolean" } },
+      ["volume"],
+    ),
+    call: (lease, params) => [`/v1/leases/${lease.lease_ref}/volumes/attach`, params],
   },
   {
     name: "cube_release",
